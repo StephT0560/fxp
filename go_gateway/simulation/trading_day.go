@@ -19,9 +19,9 @@
 //   HedgeFund    — momentum-driven, uses stop orders to manage risk
 //
 // Usage:
-//   go run simulation/trading_day.go
-//   go run simulation/trading_day.go --symbols 5 --duration 60 --participants 20
-//   go run simulation/trading_day.go --symbols 10 --duration 300 --seed 42
+//   go run ./simulation
+//   go run ./simulation --symbols 5 --duration 60 --participants 20
+//   go run ./simulation --symbols 10 --duration 300 --seed 42
 //
 // Prerequisites:
 //   cargo run  (fxp_core, terminal 1)
@@ -1029,6 +1029,24 @@ func runPhaseScheduler(phase *Phase, phaseMu *sync.RWMutex, plan []phaseSlot, do
 
 // ── Main ──────────────────────────────────────────────────────────────────────
 
+// Build symbol universe
+var baseSymbols = []struct {
+	name  string
+	price int64
+	vol   int64
+}{
+	{"AAPL", 18500, 15},
+	{"MSFT", 37500, 20},
+	{"GOOGL", 17200, 18},
+	{"AMZN", 19800, 22},
+	{"NVDA", 87500, 50},
+	{"TSLA", 25000, 35},
+	{"META", 50000, 25},
+	{"JPM", 20000, 12},
+	{"ETH/USD", 320000, 200},
+	{"BTC/USD", 6800000, 500},
+}
+
 func main() {
 	cfg, err := parseConnectionConfig(flag.CommandLine, os.Args[1:])
 	if err != nil {
@@ -1037,6 +1055,20 @@ func main() {
 
 	if *seed == 0 {
 		*seed = time.Now().UnixNano()
+	}
+	if *scenarioID != "" || *archetypes != "" {
+		profile, roles, err := scenarioConfig(*scenarioID, *archetypes, *numSymbols, *numParticipants, *durationSec, *openingAuctionSec)
+		if err != nil {
+			log.Fatal(err)
+		}
+		markets := make([]scenarioMarket, *numSymbols)
+		for i, s := range baseSymbols[:*numSymbols] {
+			markets[i] = scenarioMarket{symbol: s.name, open: s.price, fair: s.price, last: s.price, previous: s.price}
+		}
+		if err := runScenario(context.Background(), cfg, markets, profile, roles, *seed, time.Duration(*durationSec)*time.Second); err != nil {
+			log.Fatal(err)
+		}
+		return
 	}
 	rng := rand.New(rand.NewSource(*seed))
 
@@ -1057,23 +1089,6 @@ func main() {
 	testConn.Close()
 	fmt.Println("Gateway reachable ✓")
 
-	// Build symbol universe
-	baseSymbols := []struct {
-		name  string
-		price int64
-		vol   int64
-	}{
-		{"AAPL", 18500, 15},
-		{"MSFT", 37500, 20},
-		{"GOOGL", 17200, 18},
-		{"AMZN", 19800, 22},
-		{"NVDA", 87500, 50},
-		{"TSLA", 25000, 35},
-		{"META", 50000, 25},
-		{"JPM", 20000, 12},
-		{"ETH/USD", 320000, 200},
-		{"BTC/USD", 6800000, 500},
-	}
 	n := *numSymbols
 	if n > len(baseSymbols) {
 		n = len(baseSymbols)

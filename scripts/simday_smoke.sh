@@ -41,3 +41,4 @@ timeout 45 ./bin/simday -duration 5 -symbols 2 -participants 4 -seed 7 | tee "$l
 grep -q 'All participants connected' "$log_dir/simday.log"
 grep -Eq 'Orders filled: +[1-9][0-9]*' "$log_dir/simday.log"
 printf 'PASS simday: configured random secret + custom iss/aud/kid, trades observed (logs: %s)\n' "$log_dir"
+(cd go_gateway && FXP_TEST_SCENARIO_GATEWAY=127.0.0.1:8082 go test -count=1 -run '^TestScenarioMakerRequotesAfterBotFill$' ./simulation) | tee "$log_dir/reactive-maker.log"

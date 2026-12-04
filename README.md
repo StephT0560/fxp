@@ -352,16 +352,16 @@ gateway. See [simulator configuration and smoke checks](docs/simulator.md).
 cd go_gateway
 
 # Default: 5 symbols, 20 participants, 120 seconds
-go run simulation/trading_day.go
+go run ./simulation
 
 # Larger simulation
-go run simulation/trading_day.go --symbols 10 --participants 50 --duration 300
+go run ./simulation --symbols 10 --participants 50 --duration 300
 
 # Fixed random seed (live interleaving still depends on scheduling)
-go run simulation/trading_day.go --seed 42 --verbose
+go run ./simulation --seed 42 --verbose
 
 # Override the gateway; flags take precedence over environment defaults
-go run simulation/trading_day.go -gateway localhost:8082 -tls \
+go run ./simulation -gateway localhost:8082 -tls \
   -tls-ca ../certs/ca.crt -tls-cert ../certs/client.crt \
   -tls-key ../certs/client.key -tls-server-name localhost
 ```
