@@ -1,7 +1,7 @@
 # Trading-day simulator
 
 From `go_gateway/`, build `go build -o ../bin/simday ./simulation`, or run
-`go run simulation/trading_day.go`. Start core and gateway first.
+`go run ./simulation`. Start core and gateway first.
 
 Supply `FXP_JWT_SECRET` through the environment, matching the gateway. It must
 contain at least 24 **bytes** (the gateway's shared minimum). There is no CLI
@@ -59,3 +59,31 @@ environment), sets custom issuer/audience/key id, and requires the five-second
 four-participant run to exit zero with fills. Ports 8080–8082 must be free. Logs
 are retained under `target/simday-smoke.*`; processes are stopped on exit. CI runs
 this step in the existing `e2e` job, already required by `ci-success`.
+
+## Reactive scenarios
+
+The versioned scenario path runs continuously and accepts a participant mix
+from the calling application's built-in template. For example:
+
+```sh
+./bin/simday -symbols 2 -participants 5 -duration 300 -seed 7 \
+  -scenario calm-v1 -archetypes market-maker,momentum,mean-reversion,informed,noise
+```
+
+| Archetype | Behavior |
+|---|---|
+| `market-maker` | Quotes both sides. Its own partial and full fills widen its quotes for three seconds and shift them according to its inventory. |
+| `momentum` | Trades in the direction of the latest observed price change. |
+| `mean-reversion` | Trades toward the simulated fair value from the last observed execution. |
+| `informed` | Uses the current simulated fair value to cross stale quotes when the price gap reaches the base half-spread. |
+| `noise` | Sends seeded random buys and sells. |
+
+Takers use price-capped IOC orders. The simulator observes execution reports
+for its own participants, including fills against a bot. A run's seed controls
+random draws. Live timing and bot orders also affect the book. Scenario
+makers reprice using cancel/replace and request quote cleanup on disconnect.
+The optional `-scenario-deadline-ns` Unix deadline shortens the scenario
+timeline after participant startup. It never extends the configured duration.
+
+The smoke suite logs in a separate bot, trades one share against an isolated
+maker and checks that the displayed spread doubles after that partial fill.
