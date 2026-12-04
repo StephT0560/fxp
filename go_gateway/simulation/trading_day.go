@@ -270,6 +270,10 @@ func (s *SimStats) percentile(p float64) time.Duration {
 func generateJWT(secret, traderID string) string { return devjwt.Generate(secret, traderID) }
 
 func connectAndLogon(cfg connectionConfig, traderID, sessionID string) (net.Conn, error) {
+	return connectAndLogonWithCleanup(cfg, traderID, sessionID, false)
+}
+
+func connectAndLogonWithCleanup(cfg connectionConfig, traderID, sessionID string, cancelOnDisconnect bool) (net.Conn, error) {
 	conn, err := cfg.options.Dial(context.Background(), cfg.address, 5*time.Second)
 	if err != nil {
 		return nil, err
@@ -278,9 +282,10 @@ func connectAndLogon(cfg connectionConfig, traderID, sessionID string) (net.Conn
 	logon := &protobuf.FXPMessage{
 		Payload: &protobuf.FXPMessage_Logon{
 			Logon: &protobuf.Logon{
-				Token:     generateJWT(cfg.secret, traderID),
-				SessionId: sessionID,
-				Timestamp: timestamppb.Now(),
+				Token:              generateJWT(cfg.secret, traderID),
+				SessionId:          sessionID,
+				CancelOnDisconnect: cancelOnDisconnect,
+				Timestamp:          timestamppb.Now(),
 			},
 		},
 	}
@@ -1056,7 +1061,7 @@ func main() {
 	if *seed == 0 {
 		*seed = time.Now().UnixNano()
 	}
-	if *scenarioID != "" || *archetypes != "" {
+	if *scenarioID != "" || *archetypes != "" || *scenarioDeadline != 0 {
 		profile, roles, err := scenarioConfig(*scenarioID, *archetypes, *numSymbols, *numParticipants, *durationSec, *openingAuctionSec)
 		if err != nil {
 			log.Fatal(err)
@@ -1065,7 +1070,13 @@ func main() {
 		for i, s := range baseSymbols[:*numSymbols] {
 			markets[i] = scenarioMarket{symbol: s.name, open: s.price, fair: s.price, last: s.price, previous: s.price}
 		}
-		if err := runScenario(context.Background(), cfg, markets, profile, roles, *seed, time.Duration(*durationSec)*time.Second); err != nil {
+		ctx := context.Background()
+		if *scenarioDeadline != 0 {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithDeadline(ctx, time.Unix(0, *scenarioDeadline))
+			defer cancel()
+		}
+		if err := runScenario(ctx, cfg, markets, profile, roles, *seed, time.Duration(*durationSec)*time.Second); err != nil {
 			log.Fatal(err)
 		}
 		return

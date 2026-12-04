@@ -80,7 +80,10 @@ from the calling application's built-in template. For example:
 
 Takers use price-capped IOC orders. The simulator observes execution reports
 for its own participants, including fills against a bot. A run's seed controls
-random draws. Live timing and bot orders also affect the book.
+random draws. Live timing and bot orders also affect the book. Scenario
+makers reprice using cancel/replace and request quote cleanup on disconnect.
+The optional `-scenario-deadline-ns` Unix deadline shortens the scenario
+timeline after participant startup. It never extends the configured duration.
 
 The smoke suite logs in a separate bot, trades one share against an isolated
 maker and checks that the displayed spread doubles after that partial fill.

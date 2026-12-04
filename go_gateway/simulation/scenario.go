@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	cryptorand "crypto/rand"
 	"flag"
 	"fmt"
 	"math/rand"
@@ -25,8 +26,9 @@ const (
 )
 
 var (
-	scenarioID = flag.String("scenario", "", "Built-in scenario and version (for example calm-v1)")
-	archetypes = flag.String("archetypes", "", "Comma-separated participant archetypes for a built-in scenario")
+	scenarioDeadline = flag.Int64("scenario-deadline-ns", 0, "Optional Unix deadline in nanoseconds for a built-in scenario")
+	scenarioID       = flag.String("scenario", "", "Built-in scenario and version (for example calm-v1)")
+	archetypes       = flag.String("archetypes", "", "Comma-separated participant archetypes for a built-in scenario")
 )
 
 type scenarioProfile struct {
@@ -88,9 +90,10 @@ func (p scenarioProfile) offset(progress float64) int64 {
 }
 
 type makerQuote struct {
-	id        string
-	price     int64
-	canceling bool
+	id               string
+	price            int64
+	replacementID    string
+	replacementPrice int64
 }
 
 type makerBook struct {
@@ -125,6 +128,15 @@ func (b *makerBook) report(rep *pb.ExecutionReport, now time.Time) {
 	if rep.ExecutionType == pb.ExecutionType_EXEC_FILLED && rep.ExecutedQuantity > 0 {
 		b.inventory += sign * int64(rep.ExecutedQuantity)
 		b.lastFill = now
+	}
+	// The original stays live until the engine acknowledges the replacement.
+	if rep.OrderStatus == pb.OrderStatus_ORDER_REPLACED && quote.replacementID != "" {
+		*quote = makerQuote{id: quote.replacementID, price: quote.replacementPrice}
+		return
+	}
+	if rep.OrderStatus == pb.OrderStatus_ORDER_REJECTED && rep.OrigOrderId != "" {
+		quote.replacementID = ""
+		return
 	}
 	switch rep.OrderStatus {
 	case pb.OrderStatus_ORDER_FILLED, pb.OrderStatus_ORDER_CANCELED,
@@ -164,15 +176,16 @@ func (t *scenarioTrader) quote(symbol string, q *makerQuote, side pb.OrderSide, 
 		*q = makerQuote{id: id, price: price}
 		return err
 	}
-	if q.canceling || q.price == price {
+	if q.replacementID != "" || q.price == price {
 		return nil
 	}
 	t.seq++
-	q.canceling = true
-	return t.send(&pb.FXPMessage{Payload: &pb.FXPMessage_OrderCancel{OrderCancel: &pb.OrderCancelRequest{
+	q.replacementID = fmt.Sprintf("%s-%d", t.id, t.seq)
+	q.replacementPrice = price
+	return t.send(&pb.FXPMessage{Payload: &pb.FXPMessage_OrderCancelReplace{OrderCancelReplace: &pb.OrderCancelReplaceRequest{
 		Header:  &pb.FXPHeader{ProtocolVersion: "1.1", SequenceNumber: t.seq},
-		OrderId: q.id, ClientCancelId: fmt.Sprintf("%s-cancel-%d", t.id, t.seq),
-		Symbol: symbol, Sender: t.id, Receiver: "FXPExchange", Timestamp: timestamppb.Now(),
+		OrderId: q.id, NewOrderId: q.replacementID, ClientReplaceId: q.replacementID,
+		Symbol: symbol, Sender: t.id, Receiver: "FXPExchange", NewPrice: price, Timestamp: timestamppb.Now(),
 	}}})
 }
 
@@ -196,13 +209,18 @@ func (t *scenarioTrader) take(s *scenarioMarket, p scenarioProfile, rng *rand.Ra
 	}
 	// An informed trader crosses stale quotes using its private fair value.
 	// Other takers use a collar around the last observed execution.
-	center, collar := s.last, 4*p.halfSpread
-	if t.role == informedRole {
-		center, collar = s.fair, p.halfSpread
-	}
-	side, price := pb.OrderSide_BUY, center+collar
+	side, price := pb.OrderSide_BUY, s.last+4*p.halfSpread
 	if signal < 0 {
-		side, price = pb.OrderSide_SELL, max(int64(1), center-collar)
+		side, price = pb.OrderSide_SELL, max(int64(1), s.last-4*p.halfSpread)
+	}
+	if t.role == informedRole {
+		price = s.fair - p.halfSpread
+		if side == pb.OrderSide_SELL {
+			price = s.fair + p.halfSpread
+		}
+		if price < 1 {
+			return nil
+		}
 	}
 	_, err := t.order(s.symbol, side, price, 1+rng.Int31n(p.depth), pb.TimeInForce_IOC)
 	return err
@@ -223,6 +241,15 @@ func (t *scenarioTrader) read(ctx context.Context, reports chan<- scenarioReport
 			}
 			return
 		}
+		if gatewayErr := msg.GetErrorMessage(); gatewayErr != nil {
+			// Session errors (including rate limits) do not identify which
+			// request was dropped. Continuing could strand a working quote.
+			select {
+			case failures <- fmt.Errorf("%s gateway error: %s", t.id, gatewayErr.GetErrorType()):
+			case <-ctx.Done():
+			}
+			return
+		}
 		if rep := msg.GetExecutionReport(); rep != nil {
 			select {
 			case reports <- scenarioReport{t, rep}:
@@ -239,9 +266,13 @@ func runScenario(ctx context.Context, cfg connectionConfig, markets []scenarioMa
 	reports := make(chan scenarioReport, 256)
 	failures := make(chan error, len(roles))
 	traders := make([]*scenarioTrader, 0, len(roles))
+	var runID [8]byte
+	if _, err := cryptorand.Read(runID[:]); err != nil {
+		return fmt.Errorf("create scenario identity: %w", err)
+	}
 	for i, role := range roles {
-		id := fmt.Sprintf("%s-%03d", role, i)
-		conn, err := connectAndLogon(cfg, id, fmt.Sprintf("sim-%d-%d", seed, i))
+		id := fmt.Sprintf("%s-%03d-%x", role, i, runID)
+		conn, err := connectAndLogonWithCleanup(cfg, id, fmt.Sprintf("sim-%x-%d", runID, i), role == makerRole)
 		if err != nil {
 			return fmt.Errorf("%s logon: %w", id, err)
 		}
@@ -253,6 +284,14 @@ func runScenario(ctx context.Context, cfg connectionConfig, markets []scenarioMa
 	fmt.Println("✅ All participants connected")
 	rng := rand.New(rand.NewSource(seed))
 	start := time.Now()
+	if deadline, ok := ctx.Deadline(); ok {
+		if remaining := deadline.Sub(start); remaining < duration {
+			duration = remaining
+		}
+		if duration <= 0 {
+			return nil
+		}
+	}
 	end := time.NewTimer(duration)
 	defer end.Stop()
 	ticker := time.NewTicker(250 * time.Millisecond)
@@ -261,6 +300,9 @@ func runScenario(ctx context.Context, cfg connectionConfig, markets []scenarioMa
 	for {
 		select {
 		case <-ctx.Done():
+			if ctx.Err() == context.DeadlineExceeded {
+				return nil
+			}
 			return ctx.Err()
 		case <-end.C:
 			return nil
