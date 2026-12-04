@@ -36,6 +36,17 @@ func TestScenarioConfiguration(t *testing.T) {
 	}
 }
 
+func TestCalibratedScenarioRequiresOneMaker(t *testing.T) {
+	for _, roles := range []string{"market-maker,market-maker", "noise,noise"} {
+		if _, _, err := scenarioConfig("realistic-day-v1", roles, 1, 2, 120, 0); err == nil {
+			t.Fatalf("calibrated scenario accepted %q", roles)
+		}
+	}
+	if _, _, err := scenarioConfig("realistic-day-v1", "market-maker,noise", 1, 2, 120, 0); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // The smoke stack runs this with one maker and a separate authenticated bot.
 // With no other traders, only the bot's fill can trigger the widened quote.
 func TestScenarioMakerRequotesAfterBotFill(t *testing.T) {

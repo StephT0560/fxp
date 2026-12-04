@@ -67,6 +67,17 @@ func scenarioConfig(id, roles string, symbols, participants, duration, opening i
 			return profile, nil, fmt.Errorf("unknown archetype %q", role)
 		}
 	}
+	if profile.calibrated {
+		makers := 0
+		for _, role := range list {
+			if role == makerRole {
+				makers++
+			}
+		}
+		if makers != 1 {
+			return profile, nil, fmt.Errorf("realistic-day requires exactly one market maker")
+		}
+	}
 	return profile, list, nil
 }
 
