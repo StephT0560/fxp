@@ -7,6 +7,7 @@ import (
 	cryptorand "crypto/rand"
 	"flag"
 	"fmt"
+	"math"
 	"math/rand"
 	"net"
 	"strings"
@@ -37,9 +38,11 @@ type scenarioProfile struct {
 	depth      int32
 	shock      int64
 	recover    bool
+	calibrated bool
 }
 
 var scenarioProfiles = map[string]scenarioProfile{
+	"realistic-day-v1":  {halfSpread: 2, depth: 600, calibrated: true},
 	"calm-v1":           {volatility: 2, halfSpread: 4, depth: 100},
 	"volatile-v1":       {volatility: 18, halfSpread: 12, depth: 75},
 	"thin-liquidity-v1": {volatility: 5, halfSpread: 22, depth: 15},
@@ -64,12 +67,24 @@ func scenarioConfig(id, roles string, symbols, participants, duration, opening i
 			return profile, nil, fmt.Errorf("unknown archetype %q", role)
 		}
 	}
+	if profile.calibrated {
+		makers := 0
+		for _, role := range list {
+			if role == makerRole {
+				makers++
+			}
+		}
+		if makers != 1 {
+			return profile, nil, fmt.Errorf("realistic-day requires exactly one market maker")
+		}
+	}
 	return profile, list, nil
 }
 
 type scenarioMarket struct {
 	symbol                     string
 	open, fair, last, previous int64
+	busyStart                  int
 }
 
 func (s *scenarioMarket) observe(price int64) {
@@ -77,6 +92,35 @@ func (s *scenarioMarket) observe(price int64) {
 	if s.last != price {
 		s.previous, s.last = s.last, price
 	}
+}
+
+// updateCalibratedFair draws a short, randomly placed high-volatility
+// episode within each block. Both regimes use independent price innovations.
+func (s *scenarioMarket) updateCalibratedFair(step int, rng *rand.Rand) {
+	const block, busy = 40, 8
+	tick := (step - 1) % block
+	if tick == 0 {
+		s.busyStart = rng.Intn(block - busy + 1)
+	}
+	sigma := 1.5
+	if tick >= s.busyStart && tick < s.busyStart+busy {
+		sigma = 24
+	}
+	s.fair = max(s.open/2, s.fair+int64(math.Round(rng.NormFloat64()*sigma)))
+}
+
+func (t *scenarioTrader) takeCalibrated(s *scenarioMarket, rng *rand.Rand) error {
+	side, price := pb.OrderSide_BUY, s.fair+300
+	if rng.Intn(2) == 0 {
+		side, price = pb.OrderSide_SELL, max(1, s.fair-300)
+	}
+	size := int32(math.Round(math.Exp(math.Log(55) + 0.85*rng.NormFloat64())))
+	if size > 250 {
+		size = 250
+	}
+	size = max(1, size)
+	_, err := t.order(s.symbol, side, price, size, pb.TimeInForce_IOC)
+	return err
 }
 
 func (p scenarioProfile) offset(progress float64) int64 {
@@ -97,9 +141,10 @@ type makerQuote struct {
 }
 
 type makerBook struct {
-	bid, ask  makerQuote
-	inventory int64
-	lastFill  time.Time
+	bid, ask   makerQuote
+	bids, asks [2]makerQuote
+	inventory  int64
+	lastFill   time.Time
 }
 
 func (b *makerBook) prices(fair, halfSpread int64, depth int32, now time.Time) (int64, int64) {
@@ -117,12 +162,30 @@ func (b *makerBook) prices(fair, halfSpread int64, depth int32, now time.Time) (
 	return bid, max(bid+1, fair-skew+halfSpread)
 }
 
-func (b *makerBook) report(rep *pb.ExecutionReport, now time.Time) {
-	quote, sign := &b.bid, int64(1)
-	if rep.OrderId != quote.id {
-		quote, sign = &b.ask, -1
+func (b *makerBook) workingQuote(id string) (*makerQuote, int64) {
+	if id == "" {
+		return nil, 0
 	}
-	if quote.id == "" || rep.OrderId != quote.id {
+	if b.bid.id == id {
+		return &b.bid, 1
+	}
+	if b.ask.id == id {
+		return &b.ask, -1
+	}
+	for i := range b.bids {
+		if b.bids[i].id == id {
+			return &b.bids[i], 1
+		}
+		if b.asks[i].id == id {
+			return &b.asks[i], -1
+		}
+	}
+	return nil, 0
+}
+
+func (b *makerBook) report(rep *pb.ExecutionReport, now time.Time) {
+	quote, sign := b.workingQuote(rep.OrderId)
+	if quote == nil {
 		return
 	}
 	if rep.ExecutionType == pb.ExecutionType_EXEC_FILLED && rep.ExecutedQuantity > 0 {
@@ -150,6 +213,7 @@ type scenarioTrader struct {
 	conn     net.Conn
 	seq      uint64
 	books    []makerBook
+	stp      pb.SelfTradePrevention
 }
 
 func (t *scenarioTrader) send(msg *pb.FXPMessage) error {
@@ -166,7 +230,7 @@ func (t *scenarioTrader) order(symbol string, side pb.OrderSide, price int64, si
 		Header:  &pb.FXPHeader{ProtocolVersion: "1.1", SequenceNumber: t.seq},
 		OrderId: id, Sender: t.id, Receiver: "FXPExchange", Symbol: symbol,
 		Price: price, Side: side, Quantity: size, OrderType: pb.OrderType_LIMIT,
-		TimeInForce: tif, Timestamp: timestamppb.Now(),
+		TimeInForce: tif, Timestamp: timestamppb.Now(), StpMode: t.stp,
 	}}})
 }
 
@@ -187,6 +251,33 @@ func (t *scenarioTrader) quote(symbol string, q *makerQuote, side pb.OrderSide, 
 		OrderId: q.id, NewOrderId: q.replacementID, ClientReplaceId: q.replacementID,
 		Symbol: symbol, Sender: t.id, Receiver: "FXPExchange", NewPrice: price, Timestamp: timestamppb.Now(),
 	}}})
+}
+
+// Refresh the side moving away from the market first. This keeps a large
+// reference move from crossing the maker's stale quotes on the opposite side.
+func (t *scenarioTrader) quoteCalibrated(symbol string, b *makerBook, bid, ask int64, size int32) error {
+	if bid > b.bid.price {
+		if err := t.quoteSide(symbol, &b.ask, &b.asks, pb.OrderSide_SELL, ask, 6, size); err != nil {
+			return err
+		}
+		return t.quoteSide(symbol, &b.bid, &b.bids, pb.OrderSide_BUY, bid, -6, size)
+	}
+	if err := t.quoteSide(symbol, &b.bid, &b.bids, pb.OrderSide_BUY, bid, -6, size); err != nil {
+		return err
+	}
+	return t.quoteSide(symbol, &b.ask, &b.asks, pb.OrderSide_SELL, ask, 6, size)
+}
+
+func (t *scenarioTrader) quoteSide(symbol string, best *makerQuote, depth *[2]makerQuote, side pb.OrderSide, price, spacing int64, size int32) error {
+	if err := t.quote(symbol, best, side, price, size); err != nil {
+		return err
+	}
+	for i := range depth {
+		if err := t.quote(symbol, &depth[i], side, max(1, price+spacing*int64(i+1)), size); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (t *scenarioTrader) take(s *scenarioMarket, p scenarioProfile, rng *rand.Rand) error {
@@ -278,6 +369,9 @@ func runScenario(ctx context.Context, cfg connectionConfig, markets []scenarioMa
 		}
 		defer conn.Close()
 		trader := &scenarioTrader{id: id, role: role, conn: conn, books: make([]makerBook, len(markets))}
+		if profile.calibrated && role == makerRole {
+			trader.stp = pb.SelfTradePrevention_SELF_TRADE_PREVENTION_CANCEL_OLDEST
+		}
 		traders = append(traders, trader)
 		go trader.read(ctx, reports, failures)
 	}
@@ -327,14 +421,27 @@ func runScenario(ctx context.Context, cfg connectionConfig, markets []scenarioMa
 			progress := float64(now.Sub(start)) / float64(duration)
 			for i := range markets {
 				s := &markets[i]
-				noise := int64(rng.NormFloat64() * float64(profile.volatility))
-				s.fair = max(int64(1), s.open+noise+profile.offset(progress))
+				stride := 4
+				if profile.calibrated {
+					s.updateCalibratedFair(step, rng)
+					if progress < 0.2 || progress >= 0.8 {
+						stride = 1
+					}
+				} else {
+					noise := int64(rng.NormFloat64() * float64(profile.volatility))
+					s.fair = max(int64(1), s.open+noise+profile.offset(progress))
+				}
 				// Send takers first so they can interact with pre-shock liquidity.
 				for j, trader := range traders {
-					if trader.role != makerRole && (step+j)%4 == 0 {
-						if err := trader.take(s, profile, rng); err != nil {
+					if trader.role == makerRole || (step+j)%stride != 0 {
+						continue
+					}
+					if profile.calibrated && trader.role == noiseRole {
+						if err := trader.takeCalibrated(s, rng); err != nil {
 							return err
 						}
+					} else if err := trader.take(s, profile, rng); err != nil {
+						return err
 					}
 				}
 				for _, trader := range traders {
@@ -343,6 +450,12 @@ func runScenario(ctx context.Context, cfg connectionConfig, markets []scenarioMa
 					}
 					b := &trader.books[i]
 					bid, ask := b.prices(s.fair, profile.halfSpread, profile.depth, now)
+					if profile.calibrated {
+						if err := trader.quoteCalibrated(s.symbol, b, bid, ask, profile.depth); err != nil {
+							return err
+						}
+						continue
+					}
 					if err := trader.quote(s.symbol, &b.bid, pb.OrderSide_BUY, bid, profile.depth); err != nil {
 						return err
 					}
